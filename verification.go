@@ -13,20 +13,26 @@ import (
 
 	s2serrors "github.com/Slip2Sure/slip2sure-go/v2/errors"
 	"github.com/Slip2Sure/slip2sure-go/v2/model"
-	"github.com/gabriel-vasile/mimetype"
 	"github.com/google/uuid"
 )
 
 // Version is this SDK's version, reported in the User-Agent header.
-const Version = "2.0.0"
+const Version = "2.0.1"
 
 const userAgent = "slip2sure-go/" + Version
 
-// supportedImageTypes are the MIME types the API accepts. Anything else is
-// rejected locally so the caller gets a clear error without a round trip.
-var supportedImageTypes = map[string]string{
-	"image/png":  ".png",
-	"image/jpeg": ".jpg",
+// imageSignatures are the magic bytes of the formats the API accepts.
+//
+// Detection is done here rather than with a MIME-sniffing library because the
+// API accepts only these two formats. A general sniffer pulls in HTML and XML
+// tokenizers, which is a large dependency surface for a two-entry allowlist.
+var imageSignatures = []struct {
+	magic []byte
+	mime  string
+	ext   string
+}{
+	{[]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, "image/png", ".png"},
+	{[]byte{0xff, 0xd8, 0xff}, "image/jpeg", ".jpg"},
 }
 
 // dataURLPrefix matches the "data:image/png;base64," preamble that browsers
@@ -40,22 +46,17 @@ func detectImage(raw []byte) (mimeType, extension string, err error) {
 		return "", "", s2serrors.New(s2serrors.CodeFileRequired, "image is empty", 0)
 	}
 
-	detected := mimetype.Detect(raw).String()
-	// Detect can append parameters such as "; charset=utf-8".
-	if index := strings.IndexByte(detected, ';'); index != -1 {
-		detected = detected[:index]
+	for _, signature := range imageSignatures {
+		if bytes.HasPrefix(raw, signature.magic) {
+			return signature.mime, signature.ext, nil
+		}
 	}
 
-	ext, ok := supportedImageTypes[detected]
-	if !ok {
-		return "", "", s2serrors.New(
-			s2serrors.CodeFileNotSupported,
-			fmt.Sprintf("file not supported (PNG/JPEG only), detected %s", detected),
-			0,
-		)
-	}
-
-	return detected, ext, nil
+	return "", "", s2serrors.New(
+		s2serrors.CodeFileNotSupported,
+		"file not supported (PNG/JPEG only)",
+		0,
+	)
 }
 
 // multipartImage builds a multipart body carrying image under the "image"

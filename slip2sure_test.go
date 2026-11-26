@@ -755,3 +755,74 @@ func TestNewErrorCodes(t *testing.T) {
 		})
 	}
 }
+
+// Image detection is implemented in this package rather than delegated to a
+// MIME-sniffing library, so it gets direct coverage.
+func TestDetectImage(t *testing.T) {
+	jpeg := append([]byte{0xff, 0xd8, 0xff, 0xe0}, make([]byte, 32)...)
+
+	cases := []struct {
+		name     string
+		input    []byte
+		wantMIME string
+		wantExt  string
+		wantErr  error
+	}{
+		{"png", pngBytes(t), "image/png", ".png", nil},
+		{"jpeg", jpeg, "image/jpeg", ".jpg", nil},
+		{"empty", nil, "", "", s2serrors.FILE_REQUIRED},
+		{"pdf", []byte("%PDF-1.4\n%padding padding padding"), "", "", s2serrors.FILE_NOT_SUPPORTED},
+		{"gif", []byte("GIF89a\x00\x00\x00\x00"), "", "", s2serrors.FILE_NOT_SUPPORTED},
+		// A prefix of the PNG magic must not be accepted.
+		{"truncated png magic", []byte{0x89, 'P', 'N', 'G'}, "", "", s2serrors.FILE_NOT_SUPPORTED},
+		{"text", []byte("just some text, definitely not an image"), "", "", s2serrors.FILE_NOT_SUPPORTED},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mime, ext, err := detectImage(tc.input)
+			if tc.wantErr != nil {
+				if !goerrors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if mime != tc.wantMIME || ext != tc.wantExt {
+				t.Errorf("got (%q, %q), want (%q, %q)", mime, ext, tc.wantMIME, tc.wantExt)
+			}
+		})
+	}
+}
+
+// A JPEG must upload with the right part Content-Type, not just a PNG.
+func TestJPEGUpload(t *testing.T) {
+	var partType, filename string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, hdr, err := r.FormFile("image")
+		if err != nil {
+			t.Errorf("FormFile: %v", err)
+			w.WriteHeader(500)
+			return
+		}
+		defer f.Close()
+		partType = hdr.Header.Get("Content-Type")
+		filename = hdr.Filename
+		w.Write([]byte(bankOK))
+	}))
+	defer srv.Close()
+
+	jpeg := append([]byte{0xff, 0xd8, 0xff, 0xe0}, make([]byte, 32)...)
+	c := New("KEY", WithBaseURL(srv.URL))
+	if _, err := c.ScanBankSlipByFile(context.Background(), jpeg); err != nil {
+		t.Fatal(err)
+	}
+	if partType != "image/jpeg" {
+		t.Errorf("part Content-Type = %q, want image/jpeg", partType)
+	}
+	if !strings.HasSuffix(filename, ".jpg") {
+		t.Errorf("filename = %q, want a .jpg suffix", filename)
+	}
+}
