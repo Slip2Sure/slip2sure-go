@@ -1,58 +1,53 @@
-# Slip2Sure JS
-SDK สำหรับเชื่อมต่อกับระบบ [Slip2Sure](https://slip2sure.com) Service. (Golang)
+# Slip2Sure Go
+SDK for integrating with the [Slip2Sure](https://slip2sure.com) slip verification service. (Golang)
 
-หากต้องการอ่าน API Document สามารถอ่านได้ที่
-- [API Document (Truemoney)](https://app.slip2sure.com/user/api/docs/truemoney)
-- [API Document (Bank slip)](https://app.slip2sure.com/user/api/docs/bankslip)
-- [Error code](https://app.slip2sure.com/user/api/docs/errorcode)
+For the full API documentation, see:
+- [API documentation index](https://app.slip2sure.com/user/api/docs)
+- [Authentication](https://app.slip2sure.com/user/api/docs/authenticate) — Application API Key vs User API Token
+- [TrueMoney slip](https://app.slip2sure.com/user/api/docs/truemoney/by-image)
+- Bank slip — [by payload](https://app.slip2sure.com/user/api/docs/bankslip/by-payload), [by image](https://app.slip2sure.com/user/api/docs/bankslip/by-image), [by base64](https://app.slip2sure.com/user/api/docs/bankslip/by-base64)
+- [Transactions](https://app.slip2sure.com/user/api/docs/transaction/get-all-transaction)
+- [Credit balance](https://app.slip2sure.com/user/api/docs/user/credit-remaining)
+- [Application management](https://app.slip2sure.com/user/api/docs/application/get-all-application)
+- [Error codes](https://app.slip2sure.com/user/api/docs/errorcode)
 
 ## Install
 ```sh
-go get github.com/Slip2Sure/slip2sure-go
+go get github.com/Slip2Sure/slip2sure-go/v2
 ```
 
-## Example 
+The `/v2` suffix is part of the module path, not a typo: Go requires it for
+major version 2 and above, so it appears in every import too. Requires Go 1.23
+or newer.
+
+## Example
 ### Truemoney
 ```go
 package main
 
 import (
-	"io"
+	"context"
 	"log"
 	"os"
 
-	slip2surego "github.com/Slip2Sure/slip2sure-go"
+	slip2surego "github.com/Slip2Sure/slip2sure-go/v2"
 )
 
 func main() {
-	client := slip2surego.Slip2SureAPI{
-		ApiToken: "YOUR_API_KEY",
-	}
+	client := slip2surego.New("YOUR_API_KEY")
 
-	// Open file
-	f, err := os.Open("FILE_PATH") // Or you can use Echo, Gin or Fiber to recieve file
-	if err != nil {
-		log.Panicln(err)
-	}
-	if err != nil {
-		panic(err)
-	}
-	defer f.Close()
-
-	// Read all bytes
-	fileBytes, err := io.ReadAll(f)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	result, err := client.ScanTruemoneySlip(fileBytes)
+	// Or use Echo, Gin or Fiber to receive the file
+	fileBytes, err := os.ReadFile("FILE_PATH")
 	if err != nil {
 		log.Fatalln(err)
 	}
-	log.Println("Response data: ")
-	log.Println(result)
-}
 
+	result, err := client.ScanTruemoneySlip(context.Background(), fileBytes)
+	if err != nil {
+		log.Fatalln(err)
+	}
+	log.Printf("Amount: %.2f, paid at %s", result.Info.Amount, result.Info.PaidAt)
+}
 ```
 
 ### Bank Slip
@@ -60,26 +55,211 @@ func main() {
 package main
 
 import (
+	"context"
 	"log"
 
-	slip2surego "github.com/Slip2Sure/slip2sure-go"
+	slip2surego "github.com/Slip2Sure/slip2sure-go/v2"
 )
 
 func main() {
-	client := slip2surego.Slip2SureAPI{
-		ApiToken: "YOUR_API_KEY",
-	}
+	client := slip2surego.New("YOUR_API_KEY")
 
-	result, err := client.ScanBankSlipByPayload("YOUR_QR_CODE")
+	result, err := client.ScanBankSlipByPayload(context.Background(), "YOUR_QR_CODE")
 	if err != nil {
 		log.Fatalln(err)
 	}
-	log.Println("Response data: ")
-	log.Println(result)
+	log.Printf("Amount: %.2f from %s", result.Info.Amount, result.Info.Sender.DisplayName)
 }
-
 ```
 
+## Endpoints
+
+### Slip verification — needs the Application API Key
+
+| Method | API |
+| --- | --- |
+| `ScanTruemoneySlip(ctx, image)` | `POST /truemoney/v2/verify` |
+| `ScanTruemoneySlipV1(ctx, image)` | `POST /truemoney/v1/verify` (deprecated) |
+| `ScanBankSlipByPayload(ctx, payload)` | `POST /bank/v0/verifyByPayload` |
+| `ScanBankSlipByFile(ctx, image)` | `POST /bank/v0/verifyByFile` |
+| `ScanBankSlipByBase64(ctx, encoded)` | `POST /bank/v0/verifyByBase64` |
+| `ScanBankSlipByImage(ctx, image)` | same, base64 encoding the image for you |
+| `GetAllTransactions(ctx, params)` | `GET /transaction/getAllTransactions` |
+
+### Account and management — needs the User API Token
+
+| Method | API |
+| --- | --- |
+| `GetUserCredit(ctx)` | `GET /user/credit` |
+| `GetApplications(ctx)` | `GET /management/application` |
+| `GetApplication(ctx, appID)` | `GET /management/application/:id` |
+| `CreateApplication(ctx, input)` | `POST /management/application` |
+| `UpdateApplication(ctx, appID, input)` | `PUT /management/application/:id` |
+| `DeleteApplication(ctx, appID)` | `DELETE /management/application/:id` |
+| `GetApplicationAPIKey(ctx, appID)` | `GET /management/application/:id/api_key` |
+| `RotateApplicationAPIKey(ctx, appID)` | `POST /management/application/:id/api_key/rotate` |
+
+The two credentials are different things: the Application API Key verifies
+slips, and the User API Token manages applications and reads your credit.
+Configure both if you use both.
+
+```go
+client := slip2surego.New("YOUR_API_KEY",
+	slip2surego.WithUserApiToken("YOUR_USER_API_TOKEN"),
+)
+```
+
+### Bank slip from an image
+
+```go
+result, err := client.ScanBankSlipByFile(ctx, fileBytes)
+```
+
+### Transaction history
+
+```go
+page, size := 0, 50
+list, err := client.GetAllTransactions(ctx, &slip2surego.TransactionListParams{
+	Page:   &page,
+	Size:   &size,
+	Status: model.TransactionStatusCompleted,
+})
+for _, item := range list.Items {
+	log.Printf("%s %.2f %s", item.ID, item.Amount, item.Status)
+}
+log.Println("last page:", list.Pagination.IsEndPage)
+```
+
+`Page` and `Size` are pointers so that page 0, the first page, is
+distinguishable from leaving the filter unset. Pass `nil` params for the API's
+defaults.
+
+### Credit and applications
+
+```go
+credit, err := client.GetUserCredit(ctx) // credit.Credit is a float64
+if err != nil {
+	log.Fatalln(err)
+}
+
+app, err := client.CreateApplication(ctx, model.Slip2SureApplicationInput{
+	Name:         "My store",
+	Description:  "",
+	WhitelistIPs: []string{"203.0.113.10"}, // []string{"*"} allows every IP
+})
+// app.APIKey is returned in full only here, so store it now.
+```
+
+## Configuration
+
+Every option is optional; the defaults are shown in the comments.
+
+```go
+client := slip2surego.New("YOUR_API_KEY",
+	slip2surego.WithTimeout(30*time.Second),    // whole call, retries included
+	slip2surego.WithMaxRetries(2),              // pass a negative value to disable
+	slip2surego.WithRetryBackoff(500*time.Millisecond),
+	slip2surego.WithBaseURL("https://api.slip2sure.com/api/v0"),
+	slip2surego.WithHTTPClient(myClient),       // your own transport or instrumentation
+)
+```
+
+Pass a negative `WithTimeout` to disable the timeout. Each call also takes a
+`context.Context`, so a request can be cancelled or given its own deadline
+independently of the client-wide timeout.
+
+### Retries
+
+Transient failures are retried with exponential backoff and full jitter, and a
+`Retry-After` response header is honoured when present.
+
+Only `408`, `429`, `502`, `503` and `504` are retried, along with connection
+errors. `500` is deliberately **not** retried: verification costs credit, and a
+request that failed after being processed could otherwise be billed twice.
+
+`CreateApplication` and `RotateApplicationAPIKey` are never retried at all,
+whatever the status: a retried gateway error could create a second application
+or rotate the key twice and discard the key the first attempt returned.
+
+## Error handling
+
+Every API failure is an `*errors.Error` carrying the error code, the server's
+message and the HTTP status. Match it with `errors.Is`, which compares on the
+code alone:
+
+```go
+import (
+	goerrors "errors"
+
+	s2serrors "github.com/Slip2Sure/slip2sure-go/v2/errors"
+)
+
+result, err := client.ScanBankSlipByPayload(ctx, payload)
+if err != nil {
+	switch {
+	case goerrors.Is(err, s2serrors.CREDIT_INSUFFICIENT):
+		// out of credit
+	case goerrors.Is(err, s2serrors.SLIP_NOT_EXIST):
+		// not a real slip
+	default:
+		var apiErr *s2serrors.Error
+		if goerrors.As(err, &apiErr) {
+			log.Printf("%s: %s (HTTP %d)", apiErr.Code, apiErr.Message, apiErr.StatusCode)
+		}
+	}
+}
+```
+
+Sentinels exist for every documented code, including the four v1 did not
+define: `IP_NOT_ALLOWED`, `SLIP_QRCODE_NOT_EXIST`, `SLIP_BBL_PENDING` and
+`TRANSACTION_NOT_EXIST`. A code this SDK predates still arrives intact in
+`apiErr.Code` rather than being flattened to `UNKNOWN_ERROR`.
+
+`SLIP_BBL_PENDING` is worth handling on its own: Bangkok Bank returns it for a
+few minutes after a transfer, and the same slip succeeds on a later attempt.
+
+## Migrating from v1
+
+- **The import path gained a `/v2` suffix**, which Go requires for major
+  version 2 and above:
+
+  ```go
+  // before
+  import slip2surego "github.com/Slip2Sure/slip2sure-go"
+  // after
+  import slip2surego "github.com/Slip2Sure/slip2sure-go/v2"
+  ```
+
+  Because the path differs, v1 and v2 can coexist in one build, so you can
+  migrate package by package rather than all at once.
+- **Both methods now take a `context.Context` first.** Pass
+  `context.Background()` if you have nothing more specific.
+- **`New` is the preferred constructor.** The `Slip2SureAPI{ApiToken: ...}`
+  struct literal still works and still picks up every default.
+- **Monetary fields are `float64`.** `Amount`, `TransFeeAmount` and
+  `PaidLocalAmount` on a bank slip were `int`, which silently truncated satang
+  (an amount of 100.50 arrived as 100). TrueMoney's `Amount` moved from
+  `float32` to `float64` to match.
+- **Errors are `*errors.Error`, not values from `fmt.Errorf`.** Compare with
+  `errors.Is` instead of `==`. In exchange the server's message and the HTTP
+  status are no longer discarded, and `APPLICATION_LOCKED` is reported
+  correctly rather than as `UNKNOWN_ERROR`.
+- **`Slip2SureBankSlipAccount` gained `Name *string`.** The Python SDK already
+  modelled it, so some responses carry it, but it is not in the public bank
+  slip docs; it is a pointer and will simply be nil when absent.
+- **Timestamps are `model.Time`, not `time.Time`.** It embeds `time.Time`, so
+  `.Year()`, `.Format()` and `.Equal()` still work directly. The change is
+  needed because transaction timestamps arrive without a timezone offset
+  (`2026-07-08T17:38:39.744917`), which `time.Time` refuses to unmarshal.
+- **Non-PNG/JPEG uploads now fail locally** with `FILE_NOT_SUPPORTED` instead
+  of being sent and rejected by the server.
+- **There is now a 30 second default timeout.** v1 had none, so a hung
+  connection blocked forever.
+
+## Tests
+```sh
+go test ./...
+```
 
 ## LICENSE
 [MIT](./LICENSE)
