@@ -17,7 +17,7 @@ import (
 )
 
 // Version is this SDK's version, reported in the User-Agent header.
-const Version = "2.0.1"
+const Version = "2.1.0"
 
 const userAgent = "slip2sure-go/" + Version
 
@@ -212,4 +212,63 @@ func (cfg *Slip2SureAPI) ScanBankSlipByImage(ctx context.Context, image []byte) 
 		return nil, err
 	}
 	return cfg.ScanBankSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image))
+}
+
+// ScanSlipByFile verifies a slip image of either kind: the server reads its
+// QR code and decides whether it is a bank slip or a TrueMoney Wallet slip.
+// Switch on the result's Kind to read Bank or Truemoney.
+//
+// The image must be PNG or JPEG; its format is detected from its contents,
+// not a filename. A slip that is neither kind fails with SLIP_INVALID.
+func (cfg *Slip2SureAPI) ScanSlipByFile(ctx context.Context, image []byte) (*model.Slip2SureSlip, error) {
+	var resp model.Slip2SureSlip
+	if err := cfg.scanImage(ctx, "/slip/v1/verifyByFile", image, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ScanSlipByPayload verifies a slip of either kind from the payload encoded
+// in its QR code. A payload that is neither kind fails with SLIP_INVALID.
+func (cfg *Slip2SureAPI) ScanSlipByPayload(ctx context.Context, payload string) (*model.Slip2SureSlip, error) {
+	if payload == "" {
+		return nil, s2serrors.New(s2serrors.CodeValidateError, "payload is empty", 0)
+	}
+
+	var resp model.Slip2SureSlip
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByPayload", payload, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ScanSlipByBase64 verifies a slip of either kind from a base64 encoded
+// image.
+//
+// A "data:image/png;base64," prefix is stripped if present, since the API
+// expects the bare encoding.
+func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string) (*model.Slip2SureSlip, error) {
+	encoded = strings.TrimSpace(dataURLPrefix.ReplaceAllString(strings.TrimSpace(encoded), ""))
+	if encoded == "" {
+		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
+	}
+
+	var resp model.Slip2SureSlip
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ScanSlipByImage verifies a slip of either kind by base64 encoding image and
+// sending it to the base64 endpoint.
+//
+// Prefer ScanSlipByFile, which uploads the bytes directly and avoids the
+// roughly one third size increase of base64. This exists for callers whose
+// infrastructure cannot send multipart bodies.
+func (cfg *Slip2SureAPI) ScanSlipByImage(ctx context.Context, image []byte) (*model.Slip2SureSlip, error) {
+	if _, _, err := detectImage(image); err != nil {
+		return nil, err
+	}
+	return cfg.ScanSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image))
 }

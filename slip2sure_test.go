@@ -826,3 +826,211 @@ func TestJPEGUpload(t *testing.T) {
 		t.Errorf("filename = %q, want a .jpg suffix", filename)
 	}
 }
+
+// --- Auto-detect endpoints added in v2.1 ---
+
+const autoTruemoneyOK = `{"kind":"truemoney","credit":{"before":5,"usage":2,"after":3},"is_exist":true,
+"info":{"payload":"0044199","transaction_id":"T1","paid_at":"2025-02-07T14:00:30+07:00",
+"amount":1000.25,"account_from_mobile":"XXXXXX8888","account_from_name":"นายสหกิจ",
+"account_to_mobile":"XXXXXX9999","account_to_name":"นายกรมยัก"}}`
+
+// autoBankOK wraps bankOK's info in an auto-detect response.
+func autoBankOK(t *testing.T) []byte {
+	t.Helper()
+	var bank map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(bankOK), &bank); err != nil {
+		t.Fatal(err)
+	}
+	bank["kind"] = json.RawMessage(`"bank"`)
+	out, err := json.Marshal(bank)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestScanSlipEndpoints(t *testing.T) {
+	var path, contentType, partType string
+	var body map[string]string
+	bankBody := autoBankOK(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		contentType = r.Header.Get("Content-Type")
+		body, partType = nil, ""
+		if strings.HasPrefix(contentType, "multipart/") {
+			f, hdr, err := r.FormFile("image")
+			if err != nil {
+				t.Errorf("FormFile: %v", err)
+				w.WriteHeader(500)
+				return
+			}
+			f.Close()
+			partType = hdr.Header.Get("Content-Type")
+		} else {
+			json.NewDecoder(r.Body).Decode(&body)
+		}
+		if got := r.Header.Get("x-api-key"); got != "KEY" {
+			t.Errorf("api key = %q", got)
+		}
+		w.Write(bankBody)
+	}))
+	defer srv.Close()
+
+	c := New("KEY", WithBaseURL(srv.URL))
+	ctx := context.Background()
+
+	if _, err := c.ScanSlipByFile(ctx, pngBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/slip/v1/verifyByFile" || partType != "image/png" {
+		t.Errorf("file: path = %q, part Content-Type = %q", path, partType)
+	}
+
+	if _, err := c.ScanSlipByPayload(ctx, "QR"); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/slip/v1/verifyByPayload" || body["payload"] != "QR" {
+		t.Errorf("payload: path = %q, body = %v", path, body)
+	}
+
+	if _, err := c.ScanSlipByBase64(ctx, "data:image/png;base64,QUJD"); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/slip/v1/verifyByBase64" || body["payload"] != "QUJD" {
+		t.Errorf("base64: path = %q, body = %v (data URL prefix must be stripped)", path, body)
+	}
+
+	if _, err := c.ScanSlipByImage(ctx, pngBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/slip/v1/verifyByBase64" || body["payload"] == "" || body["payload"] == "QUJD" {
+		t.Errorf("image: path = %q, ScanSlipByImage did not send the encoded image", path)
+	}
+}
+
+func TestScanSlipKindBank(t *testing.T) {
+	bankBody := autoBankOK(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(bankBody)
+	}))
+	defer srv.Close()
+
+	res, err := New("KEY", WithBaseURL(srv.URL)).ScanSlipByPayload(context.Background(), "QR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Kind != model.SlipKindBank {
+		t.Errorf("Kind = %q", res.Kind)
+	}
+	if res.Bank == nil || res.Truemoney != nil {
+		t.Fatalf("Bank = %v, Truemoney = %v; want only Bank", res.Bank, res.Truemoney)
+	}
+	if res.Bank.Amount != 100.50 || res.Bank.TransRef != "R1" {
+		t.Errorf("Bank = %+v", res.Bank)
+	}
+	if res.Credit.After != 9 || res.IsExist {
+		t.Errorf("Credit = %+v, IsExist = %v", res.Credit, res.IsExist)
+	}
+}
+
+func TestScanSlipKindTruemoney(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(autoTruemoneyOK))
+	}))
+	defer srv.Close()
+
+	res, err := New("KEY", WithBaseURL(srv.URL)).ScanSlipByFile(context.Background(), pngBytes(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Kind != model.SlipKindTruemoney {
+		t.Errorf("Kind = %q", res.Kind)
+	}
+	if res.Truemoney == nil || res.Bank != nil {
+		t.Fatalf("Bank = %v, Truemoney = %v; want only Truemoney", res.Bank, res.Truemoney)
+	}
+	if res.Truemoney.Amount != 1000.25 || res.Truemoney.TransactionID != "T1" {
+		t.Errorf("Truemoney = %+v", res.Truemoney)
+	}
+	if res.Truemoney.AccountFromName == nil || *res.Truemoney.AccountFromName != "นายสหกิจ" {
+		t.Errorf("AccountFromName = %v", res.Truemoney.AccountFromName)
+	}
+	if res.Credit.Usage != 2 || !res.IsExist {
+		t.Errorf("Credit = %+v, IsExist = %v", res.Credit, res.IsExist)
+	}
+}
+
+// A kind this SDK predates keeps its raw kind and info instead of failing.
+func TestSlipUnknownKindKeptRaw(t *testing.T) {
+	var res model.Slip2SureSlip
+	if err := json.Unmarshal([]byte(`{"kind":"promptpay_x","info":{"a":1},"credit":{"before":1,"usage":0,"after":1},"is_exist":false}`), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Kind != "promptpay_x" || res.Bank != nil || res.Truemoney != nil {
+		t.Errorf("res = %+v", res)
+	}
+	if string(res.Info) != `{"a":1}` {
+		t.Errorf("Info = %s", res.Info)
+	}
+
+	var unknown model.Slip2SureSlip
+	if err := json.Unmarshal([]byte(`{"kind":"unknown","info":null}`), &unknown); err != nil {
+		t.Fatal(err)
+	}
+	if unknown.Kind != model.SlipKindUnknown || unknown.Bank != nil || unknown.Truemoney != nil {
+		t.Errorf("unknown = %+v", unknown)
+	}
+}
+
+func TestScanSlipValidation(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+	}))
+	defer srv.Close()
+
+	c := New("KEY", WithBaseURL(srv.URL))
+	ctx := context.Background()
+	if _, err := c.ScanSlipByPayload(ctx, ""); !goerrors.Is(err, s2serrors.VALIDATE_ERROR) {
+		t.Errorf("empty payload err = %v, want VALIDATE_ERROR", err)
+	}
+	if _, err := c.ScanSlipByBase64(ctx, "  "); !goerrors.Is(err, s2serrors.VALIDATE_ERROR) {
+		t.Errorf("empty base64 err = %v, want VALIDATE_ERROR", err)
+	}
+	if _, err := c.ScanSlipByBase64(ctx, "data:image/png;base64,"); !goerrors.Is(err, s2serrors.VALIDATE_ERROR) {
+		t.Errorf("prefix-only base64 err = %v, want VALIDATE_ERROR", err)
+	}
+	if _, err := c.ScanSlipByFile(ctx, []byte("not an image")); !goerrors.Is(err, s2serrors.FILE_NOT_SUPPORTED) {
+		t.Errorf("non-image err = %v, want FILE_NOT_SUPPORTED", err)
+	}
+	if n := atomic.LoadInt32(&calls); n != 0 {
+		t.Errorf("made %d requests, want 0", n)
+	}
+}
+
+// A slip that is neither kind is a 400 SLIP_INVALID, not retried.
+func TestScanSlipInvalid(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"result":"SLIP_INVALID","message":"not a slip"}`))
+	}))
+	defer srv.Close()
+
+	c := New("KEY", WithBaseURL(srv.URL), WithRetryBackoff(time.Millisecond))
+	_, err := c.ScanSlipByPayload(context.Background(), "QR")
+	if !goerrors.Is(err, s2serrors.SLIP_INVALID) {
+		t.Fatalf("err = %v, want SLIP_INVALID", err)
+	}
+	var apiErr *s2serrors.Error
+	if !goerrors.As(err, &apiErr) {
+		t.Fatal("not an *errors.Error")
+	}
+	if apiErr.Code != s2serrors.CodeSlipInvalid || apiErr.StatusCode != http.StatusBadRequest || apiErr.Message != "not a slip" {
+		t.Errorf("apiErr = %+v", apiErr)
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Errorf("calls = %d, want 1", n)
+	}
+}
