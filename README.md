@@ -72,6 +72,29 @@ func main() {
 }
 ```
 
+### Auto-detect slip
+When you do not know whether a customer sent a bank slip or a TrueMoney
+Wallet slip, let the server decide from the slip's QR code. Exactly one of
+`res.Bank` and `res.Truemoney` is set; the credit charged depends on the kind.
+
+```go
+res, err := client.ScanSlipByFile(ctx, fileBytes)
+if err != nil {
+	// a slip that is neither kind fails with s2serrors.SLIP_INVALID
+	log.Fatalln(err)
+}
+
+switch res.Kind {
+case model.SlipKindBank:
+	log.Printf("Bank slip: %.2f from %s", res.Bank.Amount, res.Bank.Sender.DisplayName)
+case model.SlipKindTruemoney:
+	log.Printf("TrueMoney slip: %.2f, paid at %s", res.Truemoney.Amount, res.Truemoney.PaidAt)
+}
+```
+
+`ScanSlipByPayload`, `ScanSlipByBase64` and `ScanSlipByImage` return the same
+result from a QR payload or a base64 image.
+
 ## Endpoints
 
 ### Slip verification — needs the Application API Key
@@ -84,6 +107,10 @@ func main() {
 | `ScanBankSlipByFile(ctx, image)` | `POST /bank/v0/verifyByFile` |
 | `ScanBankSlipByBase64(ctx, encoded)` | `POST /bank/v0/verifyByBase64` |
 | `ScanBankSlipByImage(ctx, image)` | same, base64 encoding the image for you |
+| `ScanSlipByFile(ctx, image)` | `POST /slip/v1/verifyByFile` (auto-detect bank or TrueMoney) |
+| `ScanSlipByPayload(ctx, payload)` | `POST /slip/v1/verifyByPayload` (auto-detect) |
+| `ScanSlipByBase64(ctx, encoded)` | `POST /slip/v1/verifyByBase64` (auto-detect) |
+| `ScanSlipByImage(ctx, image)` | same, base64 encoding the image for you |
 | `GetAllTransactions(ctx, params)` | `GET /transaction/getAllTransactions` |
 
 ### Account and management — needs the User API Token
@@ -201,6 +228,8 @@ if err != nil {
 		// out of credit
 	case goerrors.Is(err, s2serrors.SLIP_NOT_EXIST):
 		// not a real slip
+	case goerrors.Is(err, s2serrors.SLIP_INVALID):
+		// auto-detect: neither a bank slip nor a TrueMoney slip
 	default:
 		var apiErr *s2serrors.Error
 		if goerrors.As(err, &apiErr) {

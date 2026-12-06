@@ -34,6 +34,7 @@ const (
 	CodeSlipNotExist        Code = "SLIP_NOT_EXIST"
 	CodeSlipQRCodeNotExist  Code = "SLIP_QRCODE_NOT_EXIST"
 	CodeSlipBBLPending      Code = "SLIP_BBL_PENDING"
+	CodeSlipInvalid         Code = "SLIP_INVALID"
 	CodeTransactionNotExist Code = "TRANSACTION_NOT_EXIST"
 	CodeServerError         Code = "SERVER_ERROR"
 	CodeServiceError        Code = "SERVICE_ERROR"
@@ -80,6 +81,7 @@ var (
 	SLIP_NOT_EXIST        = &Error{Code: CodeSlipNotExist, Message: "slip not exist"}
 	SLIP_QRCODE_NOT_EXIST = &Error{Code: CodeSlipQRCodeNotExist, Message: "no QR code found in the slip"}
 	SLIP_BBL_PENDING      = &Error{Code: CodeSlipBBLPending, Message: "slip is still pending confirmation (Bangkok Bank); retry in 2-3 minutes"}
+	SLIP_INVALID          = &Error{Code: CodeSlipInvalid, Message: "slip is neither a bank slip nor a TrueMoney Wallet slip"}
 	TRANSACTION_NOT_EXIST = &Error{Code: CodeTransactionNotExist, Message: "transaction not exist"}
 	SERVER_ERROR          = &Error{Code: CodeServerError, Message: "server error"}
 	SERVICE_ERROR         = &Error{Code: CodeServiceError, Message: "service error"}
