@@ -17,7 +17,11 @@ import (
 )
 
 // Version is this SDK's version, reported in the User-Agent header.
-const Version = "2.1.0"
+const Version = "2.2.0"
+
+// APIVersion is the API version this SDK is written for, sent as
+// x-api-version on every request. https://docs.slip2sure.com/api-versions
+const APIVersion = "2026-12-08"
 
 const userAgent = "slip2sure-go/" + Version
 

@@ -1034,3 +1034,90 @@ func TestScanSlipInvalid(t *testing.T) {
 		t.Errorf("calls = %d, want 1", n)
 	}
 }
+
+// Every request asks for API version 2026-12-08 unless the client pins another.
+func TestSendsAPIVersion(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("x-api-version"))
+		w.WriteHeader(http.StatusPaymentRequired)
+		fmt.Fprint(w, `{"result":"CREDIT_INSUFFICIENT","message":"m"}`)
+	}))
+	defer srv.Close()
+
+	_, _ = New("KEY", WithBaseURL(srv.URL)).ScanBankSlipByPayload(context.Background(), "QR")
+	_, _ = New("", WithBaseURL(srv.URL), WithUserApiToken("T")).GetUserCredit(context.Background())
+	_, _ = New("KEY", WithBaseURL(srv.URL), WithAPIVersion("2025-02-07")).ScanBankSlipByPayload(context.Background(), "QR")
+
+	want := []string{APIVersion, APIVersion, "2025-02-07"}
+	if APIVersion != "2026-12-08" || fmt.Sprint(seen) != fmt.Sprint(want) {
+		t.Errorf("x-api-version = %v, want %v", seen, want)
+	}
+}
+
+func TestSlipPendingDetails(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.Header().Set("Retry-After", "95")
+		w.Header().Set("x-api-version", "2026-12-08")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"result":"SLIP_PENDING","message":"m","bank_code":"002","charged":false,"retry_after":95,"next_check_at":"2026-12-07T07:03:00.000Z","checks_left":5}`)
+	}))
+	defer srv.Close()
+
+	_, err := New("KEY", WithBaseURL(srv.URL)).ScanBankSlipByPayload(context.Background(), "QR")
+	var apiErr *s2serrors.Error
+	if !goerrors.As(err, &apiErr) {
+		t.Fatalf("err = %v, want *errors.Error", err)
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Errorf("SLIP_PENDING made %d calls, want 1 (never retried)", n)
+	}
+	if !apiErr.IsPending() || !goerrors.Is(err, s2serrors.SLIP_PENDING) || !goerrors.Is(err, s2serrors.SLIP_BBL_PENDING) {
+		t.Errorf("SLIP_PENDING should match both pending sentinels: %v", err)
+	}
+	if apiErr.RetryAfter != 95*time.Second || apiErr.APIVersion != "2026-12-08" {
+		t.Errorf("RetryAfter = %v, APIVersion = %q", apiErr.RetryAfter, apiErr.APIVersion)
+	}
+	if apiErr.Details["bank_code"] != "002" || apiErr.Details["checks_left"] != float64(5) || apiErr.Details["charged"] != false {
+		t.Errorf("Details = %v", apiErr.Details)
+	}
+	if _, ok := apiErr.Details["result"]; ok {
+		t.Errorf("Details should not repeat result: %v", apiErr.Details)
+	}
+}
+
+func TestRenamedCodesMatchBothNames(t *testing.T) {
+	for _, tc := range []struct{ wire, header string }{
+		{"SLIP_BBL_PENDING", "30"},
+		{"CREDIT_INSUFFIENCT", ""},
+		{"CREDIT_INSUFFICIENT", ""},
+	} {
+		t.Run(tc.wire, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("Retry-After", tc.header)
+				}
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprintf(w, `{"result":%q,"message":"m"}`, tc.wire)
+			}))
+			defer srv.Close()
+
+			_, err := New("KEY", WithBaseURL(srv.URL), WithAPIVersion("2025-02-07")).ScanBankSlipByPayload(context.Background(), "QR")
+			var apiErr *s2serrors.Error
+			if !goerrors.As(err, &apiErr) || string(apiErr.Code) != tc.wire {
+				t.Fatalf("err = %v", err)
+			}
+			if tc.wire == "SLIP_BBL_PENDING" {
+				if !goerrors.Is(err, s2serrors.SLIP_PENDING) || apiErr.RetryAfter != 30*time.Second {
+					t.Errorf("old pending name: Is=%v RetryAfter=%v", goerrors.Is(err, s2serrors.SLIP_PENDING), apiErr.RetryAfter)
+				}
+				return
+			}
+			if !goerrors.Is(err, s2serrors.CREDIT_INSUFFICIENT) || !goerrors.Is(err, s2serrors.CREDIT_INSUFFIENCT) || apiErr.IsPending() {
+				t.Errorf("%s should match both credit sentinels and not be pending", tc.wire)
+			}
+		})
+	}
+}

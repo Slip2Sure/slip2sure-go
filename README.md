@@ -188,8 +188,16 @@ client := slip2surego.New("YOUR_API_KEY",
 	slip2surego.WithRetryBackoff(500*time.Millisecond),
 	slip2surego.WithBaseURL("https://api.slip2sure.com/api/v0"),
 	slip2surego.WithHTTPClient(myClient),       // your own transport or instrumentation
+	slip2surego.WithAPIVersion("2026-12-08"),   // x-api-version; the default is APIVersion
 )
 ```
+
+### API version
+
+Every request sends `x-api-version: 2026-12-08` (`APIVersion`), so the answer
+does not depend on the version set on the application. Use
+`WithAPIVersion("2025-02-07")` to keep the old error names. See
+[API versions](https://docs.slip2sure.com/api-versions).
 
 Pass a negative `WithTimeout` to disable the timeout. Each call also takes a
 `context.Context`, so a request can be cancelled or given its own deadline
@@ -226,6 +234,8 @@ if err != nil {
 	switch {
 	case goerrors.Is(err, s2serrors.CREDIT_INSUFFICIENT):
 		// out of credit
+	case goerrors.Is(err, s2serrors.SLIP_PENDING):
+		// not confirmed yet: retry the same slip after apiErr.RetryAfter
 	case goerrors.Is(err, s2serrors.SLIP_NOT_EXIST):
 		// not a real slip
 	case goerrors.Is(err, s2serrors.SLIP_INVALID):
@@ -239,13 +249,18 @@ if err != nil {
 }
 ```
 
-Sentinels exist for every documented code, including the four v1 did not
-define: `IP_NOT_ALLOWED`, `SLIP_QRCODE_NOT_EXIST`, `SLIP_BBL_PENDING` and
-`TRANSACTION_NOT_EXIST`. A code this SDK predates still arrives intact in
-`apiErr.Code` rather than being flattened to `UNKNOWN_ERROR`.
+Sentinels exist for every documented code. A code this SDK predates still
+arrives intact in `apiErr.Code` rather than being flattened to `UNKNOWN_ERROR`.
 
-`SLIP_BBL_PENDING` is worth handling on its own: Bangkok Bank returns it for a
-few minutes after a transfer, and the same slip succeeds on a later attempt.
+API version `2026-12-08` renamed two codes: `SLIP_BBL_PENDING` → `SLIP_PENDING`
+and `CREDIT_INSUFFIENCT` → `CREDIT_INSUFFICIENT`. `errors.Is` matches either
+name, so `errors.Is(err, s2serrors.SLIP_PENDING)` also catches the old one.
+
+`SLIP_PENDING` (HTTP 404) is worth handling on its own: the bank or TrueMoney
+has not confirmed the transfer yet, and the same slip succeeds on a later
+attempt. The SDK does not retry it. Wait `apiErr.RetryAfter` and send it again;
+`apiErr.Details` holds `charged`, `next_check_at`, `checks_left` and, for bank
+slips, `bank_code`. `apiErr.IsPending()` is a shortcut.
 
 ## Migrating from v1
 

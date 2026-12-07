@@ -72,6 +72,10 @@ type Slip2SureAPI struct {
 	// RetryBackoff is the base delay for exponential backoff with jitter.
 	// Zero means DefaultRetryBackoff.
 	RetryBackoff time.Duration
+
+	// APIVersion is sent as x-api-version. Empty means APIVersion
+	// ("2026-12-08"); set "2025-02-07" to keep the old error names.
+	APIVersion string
 }
 
 // Option configures a Slip2SureAPI built by New.
@@ -90,6 +94,11 @@ func New(apiToken string, opts ...Option) *Slip2SureAPI {
 // application management endpoints.
 func WithUserApiToken(userApiToken string) Option {
 	return func(c *Slip2SureAPI) { c.UserApiToken = userApiToken }
+}
+
+// WithAPIVersion pins the API version sent as x-api-version.
+func WithAPIVersion(version string) Option {
+	return func(c *Slip2SureAPI) { c.APIVersion = version }
 }
 
 // WithBaseURL overrides the API root.
@@ -124,6 +133,13 @@ func (cfg *Slip2SureAPI) baseURL() string {
 		return DefaultBaseURL
 	}
 	return strings.TrimRight(cfg.BaseURL, "/")
+}
+
+func (cfg *Slip2SureAPI) apiVersion() string {
+	if cfg.APIVersion == "" {
+		return APIVersion
+	}
+	return cfg.APIVersion
 }
 
 func (cfg *Slip2SureAPI) httpClient() *http.Client {
@@ -243,7 +259,7 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 		}
 
 		if status >= 400 {
-			apiErr := s2serrors.Parse(respBody, status)
+			apiErr := s2serrors.ParseResponse(respBody, status, header)
 			if isLast || !isRetryableStatus(status) {
 				return nil, apiErr
 			}
@@ -321,6 +337,7 @@ func (cfg *Slip2SureAPI) attempt(ctx context.Context, url string, spec requestSp
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", userAgent)
+	req.Header.Set("x-api-version", cfg.apiVersion())
 
 	resp, err := cfg.httpClient().Do(req)
 	if err != nil {
