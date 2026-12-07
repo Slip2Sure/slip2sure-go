@@ -11,29 +11,36 @@ package errors
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Code is a Slip2Sure error code as returned in the "result" field.
 type Code string
 
-// Error codes documented at https://app.slip2sure.com/user/api/docs/errorcode
+// Error codes documented at https://docs.slip2sure.com/error-codes
 //
-// CodeCreditInsufficient keeps the misspelled wire value ("CREDIT_INSUFFIENCT")
-// that the API actually sends.
+// The names follow API version 2026-12-08, which this SDK requests. The
+// 2025-02-07 names (CodeSlipBBLPending, CodeCreditInsuffienct) stay for
+// clients pinned to that version; Error.Is treats each old name and its new
+// one as the same code.
 const (
 	CodeInvalidHeader       Code = "INVALID_HEADER"
 	CodeUnauthorized        Code = "UNAUTHORIZED"
 	CodeIPNotAllowed        Code = "IP_NOT_ALLOWED"
 	CodeValidateError       Code = "VALIDATE_ERROR"
 	CodeApplicationLocked   Code = "APPLICATION_LOCKED"
-	CodeCreditInsufficient  Code = "CREDIT_INSUFFIENCT"
+	CodeCreditInsufficient  Code = "CREDIT_INSUFFICIENT"
+	CodeCreditInsuffienct   Code = "CREDIT_INSUFFIENCT" // 2025-02-07 name of CodeCreditInsufficient
 	CodeFileRequired        Code = "FILE_REQUIRED"
 	CodeFileTooLarge        Code = "FILE_TOO_LARGE"
 	CodeFileNotSupported    Code = "FILE_NOT_SUPPORTED"
 	CodeSlipNotExist        Code = "SLIP_NOT_EXIST"
 	CodeSlipQRCodeNotExist  Code = "SLIP_QRCODE_NOT_EXIST"
-	CodeSlipBBLPending      Code = "SLIP_BBL_PENDING"
+	CodeSlipPending         Code = "SLIP_PENDING"
+	CodeSlipBBLPending      Code = "SLIP_BBL_PENDING" // 2025-02-07 name of CodeSlipPending
 	CodeSlipInvalid         Code = "SLIP_INVALID"
 	CodeTransactionNotExist Code = "TRANSACTION_NOT_EXIST"
 	CodeServerError         Code = "SERVER_ERROR"
@@ -41,6 +48,20 @@ const (
 	CodeServiceTimeout      Code = "SERVICE_TIMEOUT"
 	CodeUnknownError        Code = "UNKNOWN_ERROR"
 )
+
+// renamed maps the API version 2025-02-07 names to the current ones.
+var renamed = map[Code]Code{
+	CodeSlipBBLPending:    CodeSlipPending,
+	CodeCreditInsuffienct: CodeCreditInsufficient,
+}
+
+// Canonical returns the current name of code, whichever API version sent it.
+func Canonical(code Code) Code {
+	if current, ok := renamed[code]; ok {
+		return current
+	}
+	return code
+}
 
 // Error is an error returned by the Slip2Sure API.
 type Error struct {
@@ -51,6 +72,21 @@ type Error struct {
 	// StatusCode is the HTTP status code of the response, or 0 when the
 	// error was produced client side.
 	StatusCode int
+	// Details holds every other field of the error body. For SLIP_PENDING:
+	// charged, retry_after, next_check_at, checks_left and, for bank slips,
+	// bank_code.
+	Details map[string]any
+	// RetryAfter is how long to wait before sending the slip again, from the
+	// body's retry_after or the Retry-After header; zero when neither is set.
+	RetryAfter time.Duration
+	// APIVersion is the API version that answered (x-api-version header).
+	APIVersion string
+}
+
+// IsPending reports whether the bank or TrueMoney has not confirmed the slip
+// yet. The SDK does not retry it: wait RetryAfter and send the slip again.
+func (e *Error) IsPending() bool {
+	return Canonical(e.Code) == CodeSlipPending
 }
 
 func (e *Error) Error() string {
@@ -62,10 +98,11 @@ func (e *Error) Error() string {
 
 // Is reports whether target is an *Error with the same Code, so that a
 // sentinel matches any error carrying that code regardless of its message or
-// status. It makes errors.Is work as users expect.
+// status. A code renamed between API versions matches under either name, so
+// errors.Is(err, SLIP_PENDING) also matches SLIP_BBL_PENDING.
 func (e *Error) Is(target error) bool {
 	t, ok := target.(*Error)
-	return ok && t.Code == e.Code
+	return ok && Canonical(t.Code) == Canonical(e.Code)
 }
 
 // Sentinel errors, one per documented code. Match them with errors.Is.
@@ -80,7 +117,8 @@ var (
 	FILE_NOT_SUPPORTED    = &Error{Code: CodeFileNotSupported, Message: "file not supported (PNG/JPEG only)"}
 	SLIP_NOT_EXIST        = &Error{Code: CodeSlipNotExist, Message: "slip not exist"}
 	SLIP_QRCODE_NOT_EXIST = &Error{Code: CodeSlipQRCodeNotExist, Message: "no QR code found in the slip"}
-	SLIP_BBL_PENDING      = &Error{Code: CodeSlipBBLPending, Message: "slip is still pending confirmation (Bangkok Bank); retry in 2-3 minutes"}
+	SLIP_PENDING          = &Error{Code: CodeSlipPending, Message: "the bank or TrueMoney has not confirmed the transfer yet; retry after RetryAfter"}
+	SLIP_BBL_PENDING      = &Error{Code: CodeSlipBBLPending, Message: "the bank or TrueMoney has not confirmed the transfer yet; retry after RetryAfter"}
 	SLIP_INVALID          = &Error{Code: CodeSlipInvalid, Message: "slip is neither a bank slip nor a TrueMoney Wallet slip"}
 	TRANSACTION_NOT_EXIST = &Error{Code: CodeTransactionNotExist, Message: "transaction not exist"}
 	SERVER_ERROR          = &Error{Code: CodeServerError, Message: "server error"}
@@ -88,9 +126,9 @@ var (
 	SERVICE_TIMEOUT       = &Error{Code: CodeServiceTimeout, Message: "service timeout"}
 	UNKNOWN_ERROR         = &Error{Code: CodeUnknownError, Message: "unknown error"}
 
-	// CREDIT_INSUFFICIENT is the correctly spelled name. CREDIT_INSUFFIENCT
-	// is kept as an alias because that is the spelling the API uses and the
-	// name earlier versions of this SDK exported.
+	// CREDIT_INSUFFICIENT is the current name. CREDIT_INSUFFIENCT is kept as
+	// an alias for the API version 2025-02-07 spelling; both match either
+	// wire value.
 	CREDIT_INSUFFICIENT = &Error{Code: CodeCreditInsufficient, Message: "credit is insufficient"}
 	CREDIT_INSUFFIENCT  = CREDIT_INSUFFICIENT
 )
@@ -105,6 +143,12 @@ func New(code Code, message string, statusCode int) *Error {
 // and it degrades gracefully when the body is not the expected JSON (an HTML
 // error page from a proxy, for example).
 func Parse(raw []byte, statusCode int) *Error {
+	return ParseResponse(raw, statusCode, nil)
+}
+
+// ParseResponse is Parse plus what the response headers add: Retry-After
+// (when the body has no retry_after) and x-api-version.
+func ParseResponse(raw []byte, statusCode int, header http.Header) *Error {
 	var payload struct {
 		Result  string `json:"result"`
 		Message string `json:"message"`
@@ -118,11 +162,28 @@ func Parse(raw []byte, statusCode int) *Error {
 		}
 	}
 
-	return &Error{
+	details := map[string]any{}
+	_ = json.Unmarshal(raw, &details)
+	delete(details, "result")
+	delete(details, "message")
+
+	apiErr := &Error{
 		Code:       Code(payload.Result),
 		Message:    payload.Message,
 		StatusCode: statusCode,
+		Details:    details,
 	}
+	if seconds, ok := details["retry_after"].(float64); ok && seconds >= 0 {
+		apiErr.RetryAfter = time.Duration(seconds * float64(time.Second))
+	} else if header != nil {
+		if seconds, err := strconv.Atoi(strings.TrimSpace(header.Get("Retry-After"))); err == nil && seconds >= 0 {
+			apiErr.RetryAfter = time.Duration(seconds) * time.Second
+		}
+	}
+	if header != nil {
+		apiErr.APIVersion = header.Get("x-api-version")
+	}
+	return apiErr
 }
 
 // unparsableMessage describes a body that is not a Slip2Sure error envelope,
