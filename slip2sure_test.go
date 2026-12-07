@@ -579,7 +579,7 @@ func TestGetAllTransactionsQuery(t *testing.T) {
 }
 
 const appOK = `{"id":"app-1","name":"My store","description":"","usage":50,
-"whitelist_ips":["203.0.113.10"],"created_at":"2025-02-14T16:14:30.322Z",
+"whitelist_ips":["203.0.113.10"],"api_version":"2026-12-08","created_at":"2025-02-14T16:14:30.322Z",
 "updated_at":"2025-02-14T16:14:30.322Z"}`
 
 func TestApplicationManagement(t *testing.T) {
@@ -626,6 +626,9 @@ func TestApplicationManagement(t *testing.T) {
 	if len(apps[0].WhitelistIPs) != 1 {
 		t.Errorf("WhitelistIPs = %v", apps[0].WhitelistIPs)
 	}
+	if apps[0].APIVersion != "2026-12-08" {
+		t.Errorf("APIVersion = %q", apps[0].APIVersion)
+	}
 
 	app, err := c.GetApplication(ctx, "app-1")
 	if err != nil {
@@ -657,6 +660,17 @@ func TestApplicationManagement(t *testing.T) {
 	}
 	if method != http.MethodPut || path != "/management/application/app-1" {
 		t.Errorf("UpdateApplication method=%q path=%q", method, path)
+	}
+	// api_version is sent only when set (left out = unchanged).
+	if bytes.Contains(body, []byte("api_version")) {
+		t.Errorf("update body without APIVersion = %s", body)
+	}
+	input.APIVersion = "2025-02-07"
+	if _, err := c.UpdateApplication(ctx, "app-1", input); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"api_version":"2025-02-07"`)) {
+		t.Errorf("update body with APIVersion = %s", body)
 	}
 
 	key, err := c.GetApplicationAPIKey(ctx, "app-1")

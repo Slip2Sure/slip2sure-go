@@ -199,6 +199,11 @@ does not depend on the version set on the application. Use
 `WithAPIVersion("2025-02-07")` to keep the old error names. See
 [API versions](https://docs.slip2sure.com/api-versions).
 
+The version an application uses for requests *without* the header (other
+clients, curl) is its `APIVersion`: returned by `GetApplications` /
+`GetApplication` and set with `Slip2SureApplicationInput.APIVersion` in
+`CreateApplication` or `UpdateApplication`.
+
 Pass a negative `WithTimeout` to disable the timeout. Each call also takes a
 `context.Context`, so a request can be cancelled or given its own deadline
 independently of the client-wide timeout.
