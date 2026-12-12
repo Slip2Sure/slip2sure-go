@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	s2serrors "github.com/Slip2Sure/slip2sure-go/v2/errors"
@@ -17,7 +18,7 @@ import (
 )
 
 // Version is this SDK's version, reported in the User-Agent header.
-const Version = "2.2.0"
+const Version = "2.3.0"
 
 // APIVersion is the API version this SDK is written for, sent as
 // x-api-version on every request. https://docs.slip2sure.com/api-versions
@@ -64,8 +65,9 @@ func detectImage(raw []byte) (mimeType, extension string, err error) {
 }
 
 // multipartImage builds a multipart body carrying image under the "image"
-// field, and returns it with the Content-Type to send it under.
-func multipartImage(image []byte) (body []byte, contentType string, err error) {
+// field, plus any extra name/value fields, and returns it with the
+// Content-Type to send it under.
+func multipartImage(image []byte, fields ...[2]string) (body []byte, contentType string, err error) {
 	mimeType, extension, err := detectImage(image)
 	if err != nil {
 		return nil, "", err
@@ -94,6 +96,11 @@ func multipartImage(image []byte) (body []byte, contentType string, err error) {
 	if _, err := part.Write(image); err != nil {
 		return nil, "", fmt.Errorf("failed to write image: %w", err)
 	}
+	for _, field := range fields {
+		if err := writer.WriteField(field[0], field[1]); err != nil {
+			return nil, "", fmt.Errorf("failed to write field %s: %w", field[0], err)
+		}
+	}
 	if err := writer.Close(); err != nil {
 		return nil, "", fmt.Errorf("failed to close writer: %w", err)
 	}
@@ -101,9 +108,36 @@ func multipartImage(image []byte) (body []byte, contentType string, err error) {
 	return buffer.Bytes(), writer.FormDataContentType(), nil
 }
 
-// scanImage posts an image to path and decodes the response into out.
-func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byte, out any) error {
-	body, contentType, err := multipartImage(image)
+// ScanOption configures one auto-detect ScanSlip* call.
+type ScanOption func(*scanOptions)
+
+type scanOptions struct {
+	includeNames *bool
+}
+
+// IncludeNames sets whether the API reads a TrueMoney slip's sender and
+// recipient names off the image (AccountFromName / AccountToName). The API
+// defaults to true; pass false when the names are not needed, for a faster
+// answer. Bank slips ignore it, and ScanSlipByPayload has no image to read
+// them from.
+func IncludeNames(include bool) ScanOption {
+	return func(o *scanOptions) { o.includeNames = &include }
+}
+
+func applyScanOptions(opts []ScanOption) scanOptions {
+	var o scanOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// scanImage posts an image, with any extra form fields, to path and decodes
+// the response into out.
+func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byte, out any, fields ...[2]string) error {
+	body, contentType, err := multipartImage(image, fields...)
 	if err != nil {
 		return err
 	}
@@ -118,9 +152,16 @@ func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byt
 	}, out)
 }
 
-// scanPayload posts a JSON {"payload": ...} body to path.
-func (cfg *Slip2SureAPI) scanPayload(ctx context.Context, path, payload string, out any) error {
-	body, err := json.Marshal(map[string]string{"payload": payload})
+// scanPayload posts a JSON {"payload": ...} body, with any extra fields, to
+// path.
+func (cfg *Slip2SureAPI) scanPayload(ctx context.Context, path, payload string, out any, extra ...map[string]any) error {
+	fields := map[string]any{"payload": payload}
+	for _, more := range extra {
+		for name, value := range more {
+			fields[name] = value
+		}
+	}
+	body, err := json.Marshal(fields)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %w", err)
 	}
@@ -224,9 +265,15 @@ func (cfg *Slip2SureAPI) ScanBankSlipByImage(ctx context.Context, image []byte) 
 //
 // The image must be PNG or JPEG; its format is detected from its contents,
 // not a filename. A slip that is neither kind fails with SLIP_INVALID.
-func (cfg *Slip2SureAPI) ScanSlipByFile(ctx context.Context, image []byte) (*model.Slip2SureSlip, error) {
+// IncludeNames controls whether a TrueMoney slip's names are read.
+func (cfg *Slip2SureAPI) ScanSlipByFile(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureSlip, error) {
+	var fields [][2]string
+	if o := applyScanOptions(opts); o.includeNames != nil {
+		fields = append(fields, [2]string{"include_names", strconv.FormatBool(*o.includeNames)})
+	}
+
 	var resp model.Slip2SureSlip
-	if err := cfg.scanImage(ctx, "/slip/v1/verifyByFile", image, &resp); err != nil {
+	if err := cfg.scanImage(ctx, "/slip/v1/verifyByFile", image, &resp, fields...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -250,15 +297,21 @@ func (cfg *Slip2SureAPI) ScanSlipByPayload(ctx context.Context, payload string) 
 // image.
 //
 // A "data:image/png;base64," prefix is stripped if present, since the API
-// expects the bare encoding.
-func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string) (*model.Slip2SureSlip, error) {
+// expects the bare encoding. IncludeNames controls whether a TrueMoney
+// slip's names are read.
+func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string, opts ...ScanOption) (*model.Slip2SureSlip, error) {
 	encoded = strings.TrimSpace(dataURLPrefix.ReplaceAllString(strings.TrimSpace(encoded), ""))
 	if encoded == "" {
 		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
 	}
 
+	var extra map[string]any
+	if o := applyScanOptions(opts); o.includeNames != nil {
+		extra = map[string]any{"include_names": *o.includeNames}
+	}
+
 	var resp model.Slip2SureSlip
-	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp); err != nil {
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp, extra); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -270,9 +323,9 @@ func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string) (
 // Prefer ScanSlipByFile, which uploads the bytes directly and avoids the
 // roughly one third size increase of base64. This exists for callers whose
 // infrastructure cannot send multipart bodies.
-func (cfg *Slip2SureAPI) ScanSlipByImage(ctx context.Context, image []byte) (*model.Slip2SureSlip, error) {
+func (cfg *Slip2SureAPI) ScanSlipByImage(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureSlip, error) {
 	if _, _, err := detectImage(image); err != nil {
 		return nil, err
 	}
-	return cfg.ScanSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image))
+	return cfg.ScanSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image), opts...)
 }

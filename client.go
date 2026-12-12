@@ -204,12 +204,14 @@ type requestSpec struct {
 	// allowEmptyBody permits a success response with no body, as returned
 	// by DELETE with 204 No Content.
 	allowEmptyBody bool
+	// accept overrides the Accept header; empty means application/json.
+	accept string
 }
 
-// request sends spec and returns the successful response body.
-func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte, error) {
+// request sends spec and returns the successful response's body and headers.
+func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte, http.Header, error) {
 	if err := cfg.checkAuth(spec.auth); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -237,7 +239,7 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			if err := sleepCtx(ctx, cfg.backoffFor(attempt, retryAfter)); err != nil {
-				return nil, errors.Join(err, lastErr)
+				return nil, nil, errors.Join(err, lastErr)
 			}
 		}
 		retryAfter = 0
@@ -249,11 +251,11 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 			// A cancelled or expired context is the caller's decision,
 			// never something to retry around.
 			if ctx.Err() != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			lastErr = err
 			if isLast {
-				return nil, err
+				return nil, nil, err
 			}
 			continue
 		}
@@ -261,22 +263,22 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 		if status >= 400 {
 			apiErr := s2serrors.ParseResponse(respBody, status, header)
 			if isLast || !isRetryableStatus(status) {
-				return nil, apiErr
+				return nil, nil, apiErr
 			}
 			lastErr = apiErr
 			retryAfter = parseRetryAfter(header.Get("Retry-After"))
 			continue
 		}
 
-		return respBody, nil
+		return respBody, header, nil
 	}
 
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 // requestJSON sends spec and decodes the response into out.
 func (cfg *Slip2SureAPI) requestJSON(ctx context.Context, spec requestSpec, out any) error {
-	body, err := cfg.request(ctx, spec)
+	body, _, err := cfg.request(ctx, spec)
 	if err != nil {
 		return err
 	}
@@ -335,7 +337,11 @@ func (cfg *Slip2SureAPI) attempt(ctx context.Context, url string, spec requestSp
 	} else {
 		req.Header.Set("x-api-key", cfg.ApiToken)
 	}
-	req.Header.Set("Accept", "application/json")
+	if spec.accept != "" {
+		req.Header.Set("Accept", spec.accept)
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("x-api-version", cfg.apiVersion())
 
