@@ -16,4 +16,7 @@ type Slip2SureBase struct {
 	// IsExist reports whether this slip had already been verified before,
 	// which is how duplicate slips are detected.
 	IsExist bool `json:"is_exist"`
+	// ValidateResult is the outcome of the call's Validate option, or nil
+	// when it had none.
+	ValidateResult *Slip2SureValidateResult `json:"validate_result"`
 }

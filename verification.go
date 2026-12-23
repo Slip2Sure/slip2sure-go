@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -18,7 +19,7 @@ import (
 )
 
 // Version is this SDK's version, reported in the User-Agent header.
-const Version = "2.3.0"
+const Version = "2.4.0"
 
 // APIVersion is the API version this SDK is written for, sent as
 // x-api-version on every request. https://docs.slip2sure.com/api-versions
@@ -108,11 +109,12 @@ func multipartImage(image []byte, fields ...[2]string) (body []byte, contentType
 	return buffer.Bytes(), writer.FormDataContentType(), nil
 }
 
-// ScanOption configures one auto-detect ScanSlip* call.
+// ScanOption configures one Scan* call.
 type ScanOption func(*scanOptions)
 
 type scanOptions struct {
 	includeNames *bool
+	validate     *model.ValidateInput
 }
 
 // IncludeNames sets whether the API reads a TrueMoney slip's sender and
@@ -122,6 +124,35 @@ type scanOptions struct {
 // them from.
 func IncludeNames(include bool) ScanOption {
 	return func(o *scanOptions) { o.includeNames = &include }
+}
+
+// Validate has the API compare the slip with the conditions in input. The
+// outcome is in the result's ValidateResult; a slip that does not pass is not
+// an error. https://docs.slip2sure.com/validate
+func Validate(input model.ValidateInput) ScanOption {
+	return func(o *scanOptions) { o.validate = &input }
+}
+
+// noRetryIfLost reports whether repeating a call the API may have processed
+// would change its answer: the slip would be a duplicate of the first attempt.
+func (o scanOptions) noRetryIfLost() bool {
+	return o.validate != nil && o.validate.CheckDuplicate
+}
+
+// validateJSON is the validate conditions as JSON, or nil when there are none.
+func (o scanOptions) validateJSON() (json.RawMessage, error) {
+	if o.validate == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(*o.validate)
+	if err != nil {
+		var marshalErr *json.MarshalerError
+		if errors.As(err, &marshalErr) {
+			err = marshalErr.Unwrap()
+		}
+		return nil, s2serrors.New(s2serrors.CodeValidateError, err.Error(), 0)
+	}
+	return raw, nil
 }
 
 func applyScanOptions(opts []ScanOption) scanOptions {
@@ -134,9 +165,22 @@ func applyScanOptions(opts []ScanOption) scanOptions {
 	return o
 }
 
-// scanImage posts an image, with any extra form fields, to path and decodes
-// the response into out.
-func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byte, out any, fields ...[2]string) error {
+// scanImage posts an image, with its options as form fields, to path and
+// decodes the response into out.
+func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byte, out any, opts ...ScanOption) error {
+	o := applyScanOptions(opts)
+	var fields [][2]string
+	if o.includeNames != nil {
+		fields = append(fields, [2]string{"include_names", strconv.FormatBool(*o.includeNames)})
+	}
+	validate, err := o.validateJSON()
+	if err != nil {
+		return err
+	}
+	if validate != nil {
+		fields = append(fields, [2]string{"validate", string(validate)})
+	}
+
 	body, contentType, err := multipartImage(image, fields...)
 	if err != nil {
 		return err
@@ -149,17 +193,25 @@ func (cfg *Slip2SureAPI) scanImage(ctx context.Context, path string, image []byt
 		body:        body,
 		auth:        authAPIKey,
 		retryable:   true,
+
+		noRetryIfLost: o.noRetryIfLost(),
 	}, out)
 }
 
-// scanPayload posts a JSON {"payload": ...} body, with any extra fields, to
-// path.
-func (cfg *Slip2SureAPI) scanPayload(ctx context.Context, path, payload string, out any, extra ...map[string]any) error {
+// scanPayload posts a JSON {"payload": ...} body, with the options it takes,
+// to path.
+func (cfg *Slip2SureAPI) scanPayload(ctx context.Context, path, payload string, out any, opts ...ScanOption) error {
+	o := applyScanOptions(opts)
 	fields := map[string]any{"payload": payload}
-	for _, more := range extra {
-		for name, value := range more {
-			fields[name] = value
-		}
+	if o.includeNames != nil {
+		fields["include_names"] = *o.includeNames
+	}
+	validate, err := o.validateJSON()
+	if err != nil {
+		return err
+	}
+	if validate != nil {
+		fields["validate"] = validate
 	}
 	body, err := json.Marshal(fields)
 	if err != nil {
@@ -173,17 +225,19 @@ func (cfg *Slip2SureAPI) scanPayload(ctx context.Context, path, payload string, 
 		body:        body,
 		auth:        authAPIKey,
 		retryable:   true,
+
+		noRetryIfLost: o.noRetryIfLost(),
 	}, out)
 }
 
-// ScanTruemoneySlip verifies a TrueMoney Wallet slip image against the v2
+// ScanTruemoneySlip verifies a TrueMoney Wallet slip image against the v3
 // endpoint, which also returns the slip's payload and both parties' names.
 //
 // The image must be PNG or JPEG; its format is detected from its contents,
 // not a filename.
-func (cfg *Slip2SureAPI) ScanTruemoneySlip(ctx context.Context, image []byte) (*model.Slip2SureTruemoney, error) {
+func (cfg *Slip2SureAPI) ScanTruemoneySlip(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureTruemoney, error) {
 	var resp model.Slip2SureTruemoney
-	if err := cfg.scanImage(ctx, "/truemoney/v2/verify", image, &resp); err != nil {
+	if err := cfg.scanImage(ctx, "/truemoney/v3/verifyByFile", image, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -192,7 +246,7 @@ func (cfg *Slip2SureAPI) ScanTruemoneySlip(ctx context.Context, image []byte) (*
 // ScanTruemoneySlipV1 verifies a TrueMoney Wallet slip image against the v1
 // endpoint.
 //
-// Deprecated: use ScanTruemoneySlip, which calls v2. v1 omits Payload,
+// Deprecated: use ScanTruemoneySlip, which calls v3. v1 omits Payload,
 // AccountFromName and AccountToName.
 func (cfg *Slip2SureAPI) ScanTruemoneySlipV1(ctx context.Context, image []byte) (*model.Slip2SureTruemoney, error) {
 	var resp model.Slip2SureTruemoney
@@ -204,13 +258,13 @@ func (cfg *Slip2SureAPI) ScanTruemoneySlipV1(ctx context.Context, image []byte) 
 
 // ScanBankSlipByPayload verifies a bank slip from the payload encoded in its
 // QR code.
-func (cfg *Slip2SureAPI) ScanBankSlipByPayload(ctx context.Context, payload string) (*model.Slip2SureBankSlip, error) {
+func (cfg *Slip2SureAPI) ScanBankSlipByPayload(ctx context.Context, payload string, opts ...ScanOption) (*model.Slip2SureBankSlip, error) {
 	if payload == "" {
 		return nil, s2serrors.New(s2serrors.CodeValidateError, "payload is empty", 0)
 	}
 
 	var resp model.Slip2SureBankSlip
-	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByPayload", payload, &resp); err != nil {
+	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByPayload", payload, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -221,9 +275,9 @@ func (cfg *Slip2SureAPI) ScanBankSlipByPayload(ctx context.Context, payload stri
 //
 // The image must be PNG or JPEG; its format is detected from its contents,
 // not a filename.
-func (cfg *Slip2SureAPI) ScanBankSlipByFile(ctx context.Context, image []byte) (*model.Slip2SureBankSlip, error) {
+func (cfg *Slip2SureAPI) ScanBankSlipByFile(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureBankSlip, error) {
 	var resp model.Slip2SureBankSlip
-	if err := cfg.scanImage(ctx, "/bank/v0/verifyByFile", image, &resp); err != nil {
+	if err := cfg.scanImage(ctx, "/bank/v0/verifyByFile", image, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -233,14 +287,14 @@ func (cfg *Slip2SureAPI) ScanBankSlipByFile(ctx context.Context, image []byte) (
 //
 // A "data:image/png;base64," prefix is stripped if present, since the API
 // expects the bare encoding.
-func (cfg *Slip2SureAPI) ScanBankSlipByBase64(ctx context.Context, encoded string) (*model.Slip2SureBankSlip, error) {
+func (cfg *Slip2SureAPI) ScanBankSlipByBase64(ctx context.Context, encoded string, opts ...ScanOption) (*model.Slip2SureBankSlip, error) {
 	encoded = strings.TrimSpace(dataURLPrefix.ReplaceAllString(strings.TrimSpace(encoded), ""))
 	if encoded == "" {
 		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
 	}
 
 	var resp model.Slip2SureBankSlip
-	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByBase64", encoded, &resp); err != nil {
+	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByBase64", encoded, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -252,11 +306,11 @@ func (cfg *Slip2SureAPI) ScanBankSlipByBase64(ctx context.Context, encoded strin
 // Prefer ScanBankSlipByFile, which uploads the bytes directly and avoids the
 // roughly one third size increase of base64. This exists for callers whose
 // infrastructure cannot send multipart bodies.
-func (cfg *Slip2SureAPI) ScanBankSlipByImage(ctx context.Context, image []byte) (*model.Slip2SureBankSlip, error) {
+func (cfg *Slip2SureAPI) ScanBankSlipByImage(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureBankSlip, error) {
 	if _, _, err := detectImage(image); err != nil {
 		return nil, err
 	}
-	return cfg.ScanBankSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image))
+	return cfg.ScanBankSlipByBase64(ctx, base64.StdEncoding.EncodeToString(image), opts...)
 }
 
 // ScanSlipByFile verifies a slip image of either kind: the server reads its
@@ -267,13 +321,8 @@ func (cfg *Slip2SureAPI) ScanBankSlipByImage(ctx context.Context, image []byte) 
 // not a filename. A slip that is neither kind fails with SLIP_INVALID.
 // IncludeNames controls whether a TrueMoney slip's names are read.
 func (cfg *Slip2SureAPI) ScanSlipByFile(ctx context.Context, image []byte, opts ...ScanOption) (*model.Slip2SureSlip, error) {
-	var fields [][2]string
-	if o := applyScanOptions(opts); o.includeNames != nil {
-		fields = append(fields, [2]string{"include_names", strconv.FormatBool(*o.includeNames)})
-	}
-
 	var resp model.Slip2SureSlip
-	if err := cfg.scanImage(ctx, "/slip/v1/verifyByFile", image, &resp, fields...); err != nil {
+	if err := cfg.scanImage(ctx, "/slip/v1/verifyByFile", image, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -281,13 +330,13 @@ func (cfg *Slip2SureAPI) ScanSlipByFile(ctx context.Context, image []byte, opts 
 
 // ScanSlipByPayload verifies a slip of either kind from the payload encoded
 // in its QR code. A payload that is neither kind fails with SLIP_INVALID.
-func (cfg *Slip2SureAPI) ScanSlipByPayload(ctx context.Context, payload string) (*model.Slip2SureSlip, error) {
+func (cfg *Slip2SureAPI) ScanSlipByPayload(ctx context.Context, payload string, opts ...ScanOption) (*model.Slip2SureSlip, error) {
 	if payload == "" {
 		return nil, s2serrors.New(s2serrors.CodeValidateError, "payload is empty", 0)
 	}
 
 	var resp model.Slip2SureSlip
-	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByPayload", payload, &resp); err != nil {
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByPayload", payload, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -305,13 +354,8 @@ func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string, o
 		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
 	}
 
-	var extra map[string]any
-	if o := applyScanOptions(opts); o.includeNames != nil {
-		extra = map[string]any{"include_names": *o.includeNames}
-	}
-
 	var resp model.Slip2SureSlip
-	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp, extra); err != nil {
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
