@@ -8,10 +8,10 @@ type Slip2SureTruemoney struct {
 
 // Slip2SureTruemoneyInfo describes a verified TrueMoney Wallet transfer.
 //
-// Payload, AccountFromName and AccountToName are returned by the v2 endpoint
-// only, so they are empty or nil for a response from ScanTruemoneySlipV1.
+// Payload, AccountFromName and AccountToName are not returned by the old v1
+// endpoint, so they are empty or nil for a response from ScanTruemoneySlipV1.
 type Slip2SureTruemoneyInfo struct {
-	// Payload is the slip's QR code data. v2 only.
+	// Payload is the slip's QR code data.
 	Payload       string `json:"payload"`
 	TransactionID string `json:"transaction_id"`
 	PaidAt        Time   `json:"paid_at"`
@@ -20,9 +20,9 @@ type Slip2SureTruemoneyInfo struct {
 	Amount float64 `json:"amount"`
 	// AccountFromMobile is nil when the sender's number is withheld.
 	AccountFromMobile *string `json:"account_from_mobile"`
-	// AccountFromName is the sender's name. v2 only.
+	// AccountFromName is the sender's name.
 	AccountFromName *string `json:"account_from_name"`
 	AccountToMobile string  `json:"account_to_mobile"`
-	// AccountToName is the recipient's name. v2 only.
+	// AccountToName is the recipient's name.
 	AccountToName *string `json:"account_to_name"`
 }

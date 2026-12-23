@@ -110,7 +110,7 @@ res, err := client.ScanSlipByFile(ctx, fileBytes, slip2surego.IncludeNames(false
 
 | Method | API |
 | --- | --- |
-| `ScanTruemoneySlip(ctx, image)` | `POST /truemoney/v2/verify` |
+| `ScanTruemoneySlip(ctx, image)` | `POST /truemoney/v3/verifyByFile` |
 | `ScanTruemoneySlipV1(ctx, image)` | `POST /truemoney/v1/verify` (deprecated) |
 | `ScanBankSlipByPayload(ctx, payload)` | `POST /bank/v0/verifyByPayload` |
 | `ScanBankSlipByFile(ctx, image)` | `POST /bank/v0/verifyByFile` |
@@ -153,6 +153,42 @@ client := slip2surego.New("YOUR_API_KEY",
 ```go
 result, err := client.ScanBankSlipByFile(ctx, fileBytes)
 ```
+
+### Check the amount, time, receiver and duplicates
+
+Pass `slip2surego.Validate` to any `Scan*` method (except `ScanTruemoneySlipV1`)
+and the API compares the slip with your order:
+
+```go
+slip, err := client.ScanSlipByFile(ctx, fileBytes, slip2surego.Validate(model.ValidateInput{
+	Amount: model.AmountEqual(order.Total), // or model.AmountAtLeast(100)
+	Since:  &order.CreatedAt,               // or MaxAge: 30 * time.Minute
+	Receivers: []model.ValidateReceiver{ // any one may match
+		{Account: "1234556780", Bank: "KBANK"},
+		{PromptPay: &model.ValidatePromptPay{Value: "0881112222"}},
+	},
+	CheckDuplicate: true, // already verified by your application
+}))
+if err != nil {
+	log.Fatalln(err)
+}
+if !slip.ValidateResult.Passed {
+	log.Println(slip.ValidateResult.Failed) // e.g. [amount duplicate]
+}
+```
+
+It only reports. A slip that does not pass is still returned without an error
+and charged, so check `Passed` yourself. Without `CheckDuplicate`, `Passed` does
+not mean the slip is unused. Keep `TransRef` / `TransactionID` with the order as
+well: two requests for the same slip at the same moment can both say it is new.
+
+`ValidateResult` is nil when the call had no `Validate`. When the API refuses a
+condition, `apiErr.Details["fields"]` says which. All conditions:
+[docs](https://docs.slip2sure.com/validate).
+
+2.4.0 added `opts ...ScanOption` to the bank, TrueMoney and `ScanSlipByPayload`
+methods. Calls compile unchanged; an interface of your own that lists these
+methods needs the new parameter.
 
 ### Receiving QR codes
 
@@ -282,6 +318,12 @@ Transient failures are retried with exponential backoff and full jitter, and a
 Only `408`, `429`, `502`, `503` and `504` are retried, along with connection
 errors. `500` is deliberately **not** retried: verification costs credit, and a
 request that failed after being processed could otherwise be billed twice.
+
+With `CheckDuplicate`, only `429` and `503` are retried. After a connection
+error, `408`, `502` or `504` the slip may already have been verified, and a retry
+would report the customer's new slip as a duplicate. The call fails instead; if
+you send the slip again, `IsDuplicate` can be true because of your own first
+attempt.
 
 `CreateApplication` and `RotateApplicationAPIKey` are never retried at all,
 whatever the status: a retried gateway error could create a second application

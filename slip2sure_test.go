@@ -303,8 +303,8 @@ func TestZeroValueAndMissingToken(t *testing.T) {
 
 // --- Endpoints added in v2.0 ---
 
-// ScanTruemoneySlip must hit v2 and surface the fields v1 did not return.
-func TestTruemoneyV2(t *testing.T) {
+// ScanTruemoneySlip must hit v3 and surface the fields v1 did not return.
+func TestTruemoneyV3(t *testing.T) {
 	var path string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Path
@@ -320,8 +320,8 @@ func TestTruemoneyV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != "/truemoney/v2/verify" {
-		t.Errorf("path = %q, want the v2 endpoint", path)
+	if path != "/truemoney/v3/verifyByFile" {
+		t.Errorf("path = %q, want the v3 endpoint", path)
 	}
 	if res.Info.Payload != "0044199" {
 		t.Errorf("Payload = %q", res.Info.Payload)

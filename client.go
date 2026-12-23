@@ -201,6 +201,10 @@ type requestSpec struct {
 	// side effect must not happen twice, such as creating an application
 	// or rotating a key, where a retried 502 could duplicate the effect.
 	retryable bool
+	// noRetryIfLost narrows retryable to failures where the request was
+	// certainly not processed, for calls whose answer changes when they are
+	// repeated.
+	noRetryIfLost bool
 	// allowEmptyBody permits a success response with no body, as returned
 	// by DELETE with 204 No Content.
 	allowEmptyBody bool
@@ -254,7 +258,7 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 				return nil, nil, err
 			}
 			lastErr = err
-			if isLast {
+			if isLast || spec.noRetryIfLost {
 				return nil, nil, err
 			}
 			continue
@@ -262,7 +266,7 @@ func (cfg *Slip2SureAPI) request(ctx context.Context, spec requestSpec) ([]byte,
 
 		if status >= 400 {
 			apiErr := s2serrors.ParseResponse(respBody, status, header)
-			if isLast || !isRetryableStatus(status) {
+			if isLast || !isRetryableStatus(status) || (spec.noRetryIfLost && isLostAnswerStatus(status)) {
 				return nil, nil, apiErr
 			}
 			lastErr = apiErr
@@ -393,6 +397,17 @@ func isRetryableStatus(status int) bool {
 		http.StatusBadGateway,         // 502
 		http.StatusServiceUnavailable, // 503
 		http.StatusGatewayTimeout:     // 504
+		return true
+	default:
+		return false
+	}
+}
+
+// isLostAnswerStatus reports whether a retryable status can also mean the API
+// did the work and only its answer was lost on the way back.
+func isLostAnswerStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusBadGateway, http.StatusGatewayTimeout:
 		return true
 	default:
 		return false
