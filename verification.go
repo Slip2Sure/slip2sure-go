@@ -41,9 +41,37 @@ var imageSignatures = []struct {
 	{[]byte{0xff, 0xd8, 0xff}, "image/jpeg", ".jpg"},
 }
 
-// dataURLPrefix matches the "data:image/png;base64," preamble that browsers
-// prepend, which the API does not accept.
-var dataURLPrefix = regexp.MustCompile(`^data:[^;,]*(;[^;,]*)*,`)
+// dataURLPrefix matches a data URL's "data:image/png;base64," preamble,
+// capturing its type.
+var dataURLPrefix = regexp.MustCompile(`^data:([^;,]*)(?:;[^;,]*)*,`)
+
+// toDataURL writes a base64 image as the "data:image/<type>;base64," URL the
+// API requires, whether or not encoded already is one.
+//
+// The type is read from the image itself, since callers often label a JPEG as
+// PNG; an unrecognised image keeps the type it came with, for the API to judge.
+func toDataURL(encoded string) (string, error) {
+	encoded = strings.TrimSpace(encoded)
+	mimeType := "image/jpeg"
+	if prefix := dataURLPrefix.FindStringSubmatch(encoded); prefix != nil {
+		encoded = encoded[len(prefix[0]):]
+		if strings.HasPrefix(prefix[1], "image/") {
+			mimeType = prefix[1]
+		}
+	}
+	// Encoders that wrap lines are common, and the API refuses the line breaks.
+	encoded = strings.Join(strings.Fields(encoded), "")
+
+	switch {
+	case encoded == "":
+		return "", s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
+	case strings.HasPrefix(encoded, "iVBORw0KGgo"):
+		mimeType = "image/png"
+	case strings.HasPrefix(encoded, "/9j/"):
+		mimeType = "image/jpeg"
+	}
+	return "data:" + mimeType + ";base64," + encoded, nil
+}
 
 // detectImage identifies raw by its magic bytes and returns the MIME type and
 // file extension to upload it under.
@@ -285,16 +313,16 @@ func (cfg *Slip2SureAPI) ScanBankSlipByFile(ctx context.Context, image []byte, o
 
 // ScanBankSlipByBase64 verifies a bank slip from a base64 encoded image.
 //
-// A "data:image/png;base64," prefix is stripped if present, since the API
-// expects the bare encoding.
+// With or without a "data:image/png;base64," prefix; the API needs one, so it
+// is added when missing.
 func (cfg *Slip2SureAPI) ScanBankSlipByBase64(ctx context.Context, encoded string, opts ...ScanOption) (*model.Slip2SureBankSlip, error) {
-	encoded = strings.TrimSpace(dataURLPrefix.ReplaceAllString(strings.TrimSpace(encoded), ""))
-	if encoded == "" {
-		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
+	payload, err := toDataURL(encoded)
+	if err != nil {
+		return nil, err
 	}
 
 	var resp model.Slip2SureBankSlip
-	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByBase64", encoded, &resp, opts...); err != nil {
+	if err := cfg.scanPayload(ctx, "/bank/v0/verifyByBase64", payload, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -345,17 +373,17 @@ func (cfg *Slip2SureAPI) ScanSlipByPayload(ctx context.Context, payload string, 
 // ScanSlipByBase64 verifies a slip of either kind from a base64 encoded
 // image.
 //
-// A "data:image/png;base64," prefix is stripped if present, since the API
-// expects the bare encoding. IncludeNames controls whether a TrueMoney
-// slip's names are read.
+// With or without a "data:image/png;base64," prefix; the API needs one, so it
+// is added when missing. IncludeNames controls whether a TrueMoney slip's
+// names are read.
 func (cfg *Slip2SureAPI) ScanSlipByBase64(ctx context.Context, encoded string, opts ...ScanOption) (*model.Slip2SureSlip, error) {
-	encoded = strings.TrimSpace(dataURLPrefix.ReplaceAllString(strings.TrimSpace(encoded), ""))
-	if encoded == "" {
-		return nil, s2serrors.New(s2serrors.CodeValidateError, "base64 image is empty", 0)
+	payload, err := toDataURL(encoded)
+	if err != nil {
+		return nil, err
 	}
 
 	var resp model.Slip2SureSlip
-	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", encoded, &resp, opts...); err != nil {
+	if err := cfg.scanPayload(ctx, "/slip/v1/verifyByBase64", payload, &resp, opts...); err != nil {
 		return nil, err
 	}
 	return &resp, nil

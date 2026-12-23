@@ -3,6 +3,7 @@ package slip2surego
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
@@ -404,22 +405,30 @@ func TestScanBankSlipByBase64(t *testing.T) {
 	defer srv.Close()
 
 	c := New("KEY", WithBaseURL(srv.URL))
-	if _, err := c.ScanBankSlipByBase64(context.Background(), "QUJD"); err != nil {
-		t.Fatal(err)
-	}
-	if path != "/bank/v0/verifyByBase64" {
-		t.Errorf("path = %q", path)
-	}
-	if body["payload"] != "QUJD" {
-		t.Errorf("payload = %q", body["payload"])
-	}
-
-	// A browser's data URL prefix must be stripped, not sent.
-	if _, err := c.ScanBankSlipByBase64(context.Background(), "data:image/png;base64,QUJD"); err != nil {
-		t.Fatal(err)
-	}
-	if body["payload"] != "QUJD" {
-		t.Errorf("data URL prefix was not stripped: %q", body["payload"])
+	// The API refuses anything but "data:image/<type>;base64,<BASE64>".
+	png := base64.StdEncoding.EncodeToString(pngBytes(t))
+	jpeg := base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xe0, 1, 2})
+	for _, tc := range []struct{ encoded, want string }{
+		{png, "data:image/png;base64," + png},
+		{jpeg, "data:image/jpeg;base64," + jpeg},
+		{"data:image/png;base64," + png, "data:image/png;base64," + png},
+		// The image decides, not a wrong or useless label.
+		{"data:image/png;base64," + jpeg, "data:image/jpeg;base64," + jpeg},
+		{"data:application/octet-stream;base64," + png, "data:image/png;base64," + png},
+		{"data:image/webp;base64,QUJD", "data:image/webp;base64,QUJD"},
+		{"QUJD", "data:image/jpeg;base64,QUJD"},
+		// The API refuses line breaks inside the encoding.
+		{" " + png[:20] + "\r\n" + png[20:] + "\n", "data:image/png;base64," + png},
+	} {
+		if _, err := c.ScanBankSlipByBase64(context.Background(), tc.encoded); err != nil {
+			t.Fatal(err)
+		}
+		if path != "/bank/v0/verifyByBase64" {
+			t.Errorf("path = %q", path)
+		}
+		if body["payload"] != tc.want {
+			t.Errorf("payload of %.40q = %.60q, want %.60q", tc.encoded, body["payload"], tc.want)
+		}
 	}
 
 	if _, err := c.ScanBankSlipByBase64(context.Background(), "  "); !goerrors.Is(err, s2serrors.VALIDATE_ERROR) {
@@ -430,7 +439,7 @@ func TestScanBankSlipByBase64(t *testing.T) {
 	if _, err := c.ScanBankSlipByImage(context.Background(), pngBytes(t)); err != nil {
 		t.Fatal(err)
 	}
-	if body["payload"] == "" || body["payload"] == "QUJD" {
+	if body["payload"] != "data:image/png;base64,"+png {
 		t.Error("ScanBankSlipByImage did not send the encoded image")
 	}
 }
@@ -910,14 +919,14 @@ func TestScanSlipEndpoints(t *testing.T) {
 	if _, err := c.ScanSlipByBase64(ctx, "data:image/png;base64,QUJD"); err != nil {
 		t.Fatal(err)
 	}
-	if path != "/slip/v1/verifyByBase64" || body["payload"] != "QUJD" {
-		t.Errorf("base64: path = %q, body = %v (data URL prefix must be stripped)", path, body)
+	if path != "/slip/v1/verifyByBase64" || body["payload"] != "data:image/png;base64,QUJD" {
+		t.Errorf("base64: path = %q, body = %v (must be sent as a data URL)", path, body)
 	}
 
 	if _, err := c.ScanSlipByImage(ctx, pngBytes(t)); err != nil {
 		t.Fatal(err)
 	}
-	if path != "/slip/v1/verifyByBase64" || body["payload"] == "" || body["payload"] == "QUJD" {
+	if path != "/slip/v1/verifyByBase64" || !strings.HasPrefix(body["payload"], "data:image/png;base64,iVBORw0KGgo") {
 		t.Errorf("image: path = %q, ScanSlipByImage did not send the encoded image", path)
 	}
 }

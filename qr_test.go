@@ -296,7 +296,7 @@ func TestIncludeNames(t *testing.T) {
 	if _, err := c.ScanSlipByBase64(ctx, "QUJD", IncludeNames(false)); err != nil {
 		t.Fatal(err)
 	}
-	if body["include_names"] != false || body["payload"] != "QUJD" {
+	if body["include_names"] != false || body["payload"] != "data:image/jpeg;base64,QUJD" {
 		t.Errorf("body = %v", body)
 	}
 	if _, err := c.ScanSlipByImage(ctx, pngBytes(t), IncludeNames(true)); err != nil {
